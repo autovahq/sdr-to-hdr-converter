@@ -1,0 +1,52 @@
+# Puts the installer from the website here as a release, by itself, when it changes.
+name: Release
+on:
+  schedule:
+    - cron: '47 21 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+concurrency: release
+env:
+  FILE: Autova-HDR-Converter-Setup.exe
+  PROGRAM: AI SDR to HDR Converter
+  PAGE: https://autovahq.com/sdr-to-hdr/
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Look for a new installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # GitHub switches a schedule off after 60 quiet days; this keeps it on
+          gh api -X PUT "repos/$env:GH_REPO/actions/workflows/release.yml/enable"
+          $url = "https://api.autovahq.com/dl/$env:FILE"
+          Invoke-WebRequest $url -OutFile $env:FILE -MaximumRetryCount 4 -RetryIntervalSec 20
+          $b = [IO.File]::ReadAllBytes("$PWD\$env:FILE")
+          if ($b.Length -lt 5MB -or $b[0] -ne 77 -or $b[1] -ne 90) { throw "Not an installer: $($b.Length) bytes" }
+          $sha = (Get-FileHash $env:FILE -Algorithm SHA256).Hash.ToLower()
+          $all = gh api "repos/$env:GH_REPO/releases?per_page=100" | ConvertFrom-Json
+          if ($all | Where-Object { $_.body -like "*$sha*" }) { "Nothing new: $sha"; exit 0 }
+          # the version written in the file, else the one noted in versions.json, else the date
+          $v = ((Get-Item $env:FILE).VersionInfo.ProductVersion ?? '').Trim() -replace '^(\d+\.\d+\.\d+)\.0$', '$1'
+          if ($v -notmatch '^\d+\.\d+(\.\d+)*$' -or $v -match '^[0.]+$') {
+            $known = if (Test-Path versions.json) { (Get-Content versions.json -Raw | ConvertFrom-Json).$sha }
+            $v = $known ?? (Get-Date -Format 'yyyy.MM.dd')
+          }
+          $tag = "v$v"
+          if ($all.tag_name -contains $tag) { $tag = "$tag-$(Get-Date -Format 'yyyyMMdd')" }
+          @"
+          **[Download $env:FILE]($("https://github.com/$env:GH_REPO/releases/download/$tag/$env:FILE"))** for Windows 10 and 11, 64-bit.
+
+          About the program: $env:PAGE
+
+          SHA-256: ``$sha``
+
+          The "Source code" files below are made by GitHub and hold only the pictures and text of this page.
+          "@ | Set-Content notes.md
+          gh release create $tag $env:FILE --title "$env:PROGRAM $v" --notes-file notes.md --latest
